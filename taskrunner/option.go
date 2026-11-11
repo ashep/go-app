@@ -19,7 +19,7 @@ func WithLogger(l zerolog.Logger) RunnerOption {
 }
 
 type taskCfg struct {
-	autoRestart     time.Duration
+	restart         time.Duration
 	shutdownTimeout time.Duration
 }
 
@@ -31,8 +31,8 @@ func WithShutdownTimeout(d time.Duration) TaskOption {
 	}
 }
 
-func WithAutoRestart(a time.Duration) TaskOption {
+func WithRestart(a time.Duration) TaskOption {
 	return func(o *taskCfg) {
-		o.autoRestart = a
+		o.restart = a
 	}
 }

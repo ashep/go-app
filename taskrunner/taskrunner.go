@@ -4,18 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
 )
 
+const (
+	DefaultShutdownTimeout = 5 * time.Second
+)
+
 type Runnable interface {
 	Run(context.Context) error
-	Shutdown() error
 }
 
 type task struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopped  chan struct{}
 	name     string
 	runnable Runnable
 	cfg      taskCfg
@@ -24,7 +31,8 @@ type task struct {
 type Runner struct {
 	mux       sync.Mutex
 	taskNames map[string]struct{}
-	tasks     []task
+	tasks     []*task
+	stopping  chan struct{}
 	l         zerolog.Logger
 }
 
@@ -37,13 +45,14 @@ func New(opt ...RunnerOption) *Runner {
 	}
 
 	return &Runner{
-		tasks:     make([]task, 0),
+		tasks:     make([]*task, 0),
 		taskNames: make(map[string]struct{}),
+		stopping:  make(chan struct{}),
 		l:         cfg.l,
 	}
 }
 
-func (tr *Runner) Run(ctx context.Context, name string, r Runnable, opts ...TaskOption) error {
+func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 	tr.mux.Lock()
 	defer tr.mux.Unlock()
 
@@ -52,11 +61,25 @@ func (tr *Runner) Run(ctx context.Context, name string, r Runnable, opts ...Task
 	}
 
 	cfg := taskCfg{
-		shutdownTimeout: time.Second * 5,
+		shutdownTimeout: DefaultShutdownTimeout,
 	}
 	for _, o := range opts {
 		o(&cfg)
 	}
+
+	taskCtx, taskCancel := context.WithCancel(context.Background())
+	tsk := &task{
+		ctx:      taskCtx,
+		cancel:   taskCancel,
+		stopped:  make(chan struct{}),
+		name:     name,
+		runnable: r,
+		cfg:      cfg,
+	}
+
+	tr.taskNames[name] = struct{}{}
+	tr.tasks = append(tr.tasks, tsk)
+	tr.l.Info().Msgf("%s started", name)
 
 	go func() {
 		defer func() {
@@ -66,9 +89,10 @@ func (tr *Runner) Run(ctx context.Context, name string, r Runnable, opts ...Task
 
 			tr.l.Info().Msgf("%s stopped", name)
 
+			// Remove task handle from task map
 			tr.mux.Lock()
 			delete(tr.taskNames, name)
-			newTasks := make([]task, 0, len(tr.tasks)-1)
+			newTasks := make([]*task, 0, len(tr.tasks)-1)
 			for _, t := range tr.tasks {
 				if t.name != name {
 					newTasks = append(newTasks, t)
@@ -77,70 +101,64 @@ func (tr *Runner) Run(ctx context.Context, name string, r Runnable, opts ...Task
 			tr.tasks = newTasks
 			tr.mux.Unlock()
 
-			if cfg.autoRestart > 0 {
+			close(tsk.stopped)
+
+			if cfg.restart > 0 {
 				select {
-				case <-ctx.Done():
+				case <-tr.stopping:
 					return
-				case <-time.After(cfg.autoRestart):
+				case <-time.After(cfg.restart):
 					tr.l.Warn().Msgf("restarting %s", name)
-					_ = tr.Run(ctx, name, r, opts...)
+					_ = tr.Run(name, r, opts...)
 				}
 			}
 		}()
 
-		if err := r.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := r.Run(tsk.ctx); err != nil && !errors.Is(err, context.Canceled) {
 			tr.l.Error().Err(err).Msgf("%s stopped with error", name)
 		}
 	}()
 
-	tr.taskNames[name] = struct{}{}
-	tr.tasks = append(tr.tasks, task{
-		name:     name,
-		runnable: r,
-		cfg:      cfg,
-	})
-	tr.l.Info().Msgf("%s started", name)
-
 	return nil
 }
 
-// Wait waits until context is done and then calls Shutdown on each runnable
-func (tr *Runner) Wait(ctx context.Context) error {
+// Wait waits until context is done and then calls Shutdown on each non-exited runnable
+func (tr *Runner) Wait(ctx context.Context) {
 	<-ctx.Done()
 
+	close(tr.stopping)
+
 	tr.mux.Lock()
-	defer tr.mux.Unlock()
+	tasks := make([]*task, len(tr.tasks))
+	copy(tasks, tr.tasks)
+	tr.mux.Unlock()
 
-	shutdownErr := make(chan error)
-	resErr := make([]error, 0)
+	for _, tsk := range slices.Backward(tasks) {
+		sCtx, sCancel := context.WithTimeout(context.Background(), tsk.cfg.shutdownTimeout)
 
-	for i := len(tr.tasks) - 1; i >= 0; i-- {
-		go func(t *task) {
-			var err error
+		tsk.cancel() // ask task to stop
 
-			sCtx, sCancel := context.WithTimeout(context.Background(), t.cfg.shutdownTimeout)
-			defer sCancel()
-
-			defer func() {
-				if p := recover(); p != nil {
-					err = fmt.Errorf("%s panicked on shutdown: %v", t.name, p)
-				}
-
-				shutdownErr <- err
-			}()
-
+	loop: // Wait while the task stops
+		for {
 			select {
 			case <-sCtx.Done():
-				shutdownErr <- sCtx.Err()
-			default:
-				err = t.runnable.Shutdown()
+				tr.l.Error().Msgf("%s did not stop in time", tsk.name)
+				break loop
+			case <-tsk.stopped:
+				found := false
+				tr.mux.Lock()
+				for name := range tr.taskNames {
+					if name == tsk.name {
+						found = true
+					}
+				}
+				tr.mux.Unlock()
+				if !found {
+					break loop
+				}
 			}
-		}(&tr.tasks[i])
-
-		if err := <-shutdownErr; err != nil {
-			resErr = append(resErr, err)
 		}
-	}
 
-	return errors.Join(resErr...)
+		sCancel()
+	}
 }
