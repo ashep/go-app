@@ -97,6 +97,10 @@ func (l *Logger) AssertContains(s string) {
 	assert.Contains(l.t, l.w.Content(), s)
 }
 
+func (l *Logger) AssertContainsTimes(s string, times int) {
+	assert.Equal(l.t, times, strings.Count(l.w.Content(), s))
+}
+
 func (l *Logger) AssertNotContains(s string) {
 	assert.NotContains(l.t, l.w.Content(), s)
 }
