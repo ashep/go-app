@@ -133,16 +133,12 @@ func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 	return nil
 }
 
-// Wait waits for ctx is done and then calls Shutdown on each non-exited runnable.
+// Wait waits for ctx is done and then calls Shutdown on each non-exited runnable in reverse order.
 func (tr *Runner) Wait(ctx context.Context) {
 	<-ctx.Done()
 
-	// Make sure no more tasks can be started
-	tr.once.Do(func() {
-		close(tr.stop)
-	})
-
 	tr.mux.Lock()
+	tr.once.Do(func() { close(tr.stop) })
 	tasks := make([]*task, len(tr.tasks))
 	copy(tasks, tr.tasks)
 	tr.mux.Unlock()
@@ -151,25 +147,10 @@ func (tr *Runner) Wait(ctx context.Context) {
 		tsk.cancel()
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), tsk.cfg.shutdownTimeout)
 
-	loop:
-		for {
-			select {
-			case <-waitCtx.Done():
-				tr.l.Error().Msgf("%s did not stop in time", tsk.name)
-				break loop
-			case <-tsk.stop:
-				found := false
-				tr.mux.Lock()
-				for name := range tr.taskNames {
-					if name == tsk.name {
-						found = true
-					}
-				}
-				tr.mux.Unlock()
-				if !found {
-					break loop
-				}
-			}
+		select {
+		case <-waitCtx.Done():
+			tr.l.Error().Msgf("%s did not stop in time", tsk.name)
+		case <-tsk.stop:
 		}
 
 		waitCancel()
