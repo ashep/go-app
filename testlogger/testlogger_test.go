@@ -138,6 +138,19 @@ func TestLogger(main *testing.T) {
 		tl.AssertContains("test message")
 	})
 
+	main.Run("AssertContainsTimes", func(t *testing.T) {
+		t.Parallel()
+
+		tl := testlogger.New(t)
+		l := tl.Logger()
+
+		l.Info().Msg("test message")
+		l.Info().Msg("test message")
+		l.Info().Msg("test message")
+
+		tl.AssertContainsTimes("test message", 3)
+	})
+
 	main.Run("AssertNotContains", func(t *testing.T) {
 		t.Parallel()
 
