@@ -20,7 +20,6 @@ type Runnable interface {
 }
 
 type task struct {
-	ctx      context.Context
 	cancel   context.CancelFunc
 	stop     chan struct{}
 	name     string
@@ -76,7 +75,6 @@ func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 
 	tCtx, tCancel := context.WithCancel(context.Background())
 	tsk := &task{
-		ctx:      tCtx,
 		cancel:   tCancel,
 		stop:     make(chan struct{}),
 		name:     name,
@@ -125,7 +123,7 @@ func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 			}
 		}()
 
-		if err := r.Run(tsk.ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := r.Run(tCtx); err != nil && !errors.Is(err, context.Canceled) {
 			tr.l.Error().Err(err).Msgf("%s stopped with error", name)
 		}
 	}()
@@ -133,7 +131,7 @@ func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 	return nil
 }
 
-// Wait waits for ctx is done and then calls Shutdown on each non-exited runnable in reverse order.
+// Wait waits for ctx is done and then stops tasks in reverse order.
 func (tr *Runner) Wait(ctx context.Context) {
 	<-ctx.Done()
 

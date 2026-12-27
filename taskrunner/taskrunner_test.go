@@ -125,12 +125,11 @@ func TestRunner_Run(main *testing.T) {
 			l.AssertContainsTimes(`{"level":"info","message":"task-B started"}`, 1)
 			l.AssertContainsTimes(`{"level":"error","message":"task-B did not stop in time"}`, 1)
 
-			//
 			l.AssertContainsTimes(`{"level":"info","message":"task-C started"}`, 1)
 			l.AssertContainsTimes(`{"level":"error","error":"assert.AnError general error for testing","message":"task-C stopped with error"}`, 1)
 			l.AssertContainsTimes(`{"level":"info","message":"task-C stopped"}`, 1)
 
-			// Successfully restarted
+			// Successfully restarted after first failure
 			l.AssertContainsTimes(`{"level":"info","message":"task-D started"}`, 2)
 			l.AssertContainsTimes(`{"level":"error","error":"assert.AnError general error for testing","message":"task-D stopped with error"}`, 1)
 			l.AssertContainsTimes(`{"level":"warn","message":"restarting task-D"}`, 1)
@@ -163,7 +162,7 @@ func TestRunner_Run(main *testing.T) {
 		})
 	})
 
-	main.Run("WaitRepeatedCallNoPanic", func(t *testing.T) {
+	main.Run("WaitRepeatedCallNotPanics", func(t *testing.T) {
 		t.Parallel()
 
 		tr, mock, _ := setUp(t)
