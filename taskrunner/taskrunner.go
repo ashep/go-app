@@ -22,7 +22,7 @@ type Runnable interface {
 type task struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
-	stopped  chan struct{}
+	stop     chan struct{}
 	name     string
 	runnable Runnable
 	cfg      taskCfg
@@ -30,9 +30,10 @@ type task struct {
 
 type Runner struct {
 	mux       sync.Mutex
+	once      sync.Once
 	taskNames map[string]struct{}
 	tasks     []*task
-	stopping  chan struct{}
+	stop      chan struct{}
 	l         zerolog.Logger
 }
 
@@ -47,7 +48,7 @@ func New(opt ...RunnerOption) *Runner {
 	return &Runner{
 		tasks:     make([]*task, 0),
 		taskNames: make(map[string]struct{}),
-		stopping:  make(chan struct{}),
+		stop:      make(chan struct{}),
 		l:         cfg.l,
 	}
 }
@@ -55,6 +56,12 @@ func New(opt ...RunnerOption) *Runner {
 func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 	tr.mux.Lock()
 	defer tr.mux.Unlock()
+
+	select {
+	case <-tr.stop:
+		return errors.New("task runner stopped")
+	default:
+	}
 
 	if _, ok := tr.taskNames[name]; ok {
 		return fmt.Errorf("%s is already running", name)
@@ -67,11 +74,11 @@ func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 		o(&cfg)
 	}
 
-	taskCtx, taskCancel := context.WithCancel(context.Background())
+	tCtx, tCancel := context.WithCancel(context.Background())
 	tsk := &task{
-		ctx:      taskCtx,
-		cancel:   taskCancel,
-		stopped:  make(chan struct{}),
+		ctx:      tCtx,
+		cancel:   tCancel,
+		stop:     make(chan struct{}),
 		name:     name,
 		runnable: r,
 		cfg:      cfg,
@@ -83,6 +90,8 @@ func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 
 	go func() {
 		defer func() {
+			defer tsk.cancel()
+
 			if p := recover(); p != nil {
 				tr.l.Error().Err(fmt.Errorf("%v", p)).Msgf("%s panicked", name)
 			}
@@ -101,15 +110,17 @@ func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 			tr.tasks = newTasks
 			tr.mux.Unlock()
 
-			close(tsk.stopped)
+			close(tsk.stop)
 
 			if cfg.restart > 0 {
 				select {
-				case <-tr.stopping:
+				case <-tr.stop:
 					return
 				case <-time.After(cfg.restart):
 					tr.l.Warn().Msgf("restarting %s", name)
-					_ = tr.Run(name, r, opts...)
+					if err := tr.Run(name, r, opts...); err != nil {
+						tr.l.Error().Err(err).Msgf("%s restart failed", name)
+					}
 				}
 			}
 		}()
@@ -122,11 +133,14 @@ func (tr *Runner) Run(name string, r Runnable, opts ...TaskOption) error {
 	return nil
 }
 
-// Wait waits until context is done and then calls Shutdown on each non-exited runnable
+// Wait waits for ctx is done and then calls Shutdown on each non-exited runnable.
 func (tr *Runner) Wait(ctx context.Context) {
 	<-ctx.Done()
 
-	close(tr.stopping)
+	// Make sure no more tasks can be started
+	tr.once.Do(func() {
+		close(tr.stop)
+	})
 
 	tr.mux.Lock()
 	tasks := make([]*task, len(tr.tasks))
@@ -134,17 +148,16 @@ func (tr *Runner) Wait(ctx context.Context) {
 	tr.mux.Unlock()
 
 	for _, tsk := range slices.Backward(tasks) {
-		sCtx, sCancel := context.WithTimeout(context.Background(), tsk.cfg.shutdownTimeout)
+		tsk.cancel()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), tsk.cfg.shutdownTimeout)
 
-		tsk.cancel() // ask task to stop
-
-	loop: // Wait while the task stops
+	loop:
 		for {
 			select {
-			case <-sCtx.Done():
+			case <-waitCtx.Done():
 				tr.l.Error().Msgf("%s did not stop in time", tsk.name)
 				break loop
-			case <-tsk.stopped:
+			case <-tsk.stop:
 				found := false
 				tr.mux.Lock()
 				for name := range tr.taskNames {
@@ -159,6 +172,6 @@ func (tr *Runner) Wait(ctx context.Context) {
 			}
 		}
 
-		sCancel()
+		waitCancel()
 	}
 }
